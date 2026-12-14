@@ -24,7 +24,21 @@
                 </Grid>
             </Border>
 
-                <StackPanel Spacing="8">
+            <Border Padding="16" CornerRadius="10" Background="#2B2C2F" BorderBrush="#3D3F43" BorderThickness="1">
+                <Grid ColumnSpacing="16">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <StackPanel Spacing="4" VerticalAlignment="Center">
+                        <TextBlock Text="Новогодняя гирлянда" FontSize="16" FontWeight="SemiBold" Foreground="#F2F2F2" />
+                        <TextBlock x:Name="LightsStateText" Text="Выключена" Foreground="#A5A7AB" />
+                    </StackPanel>
+                    <ToggleSwitch x:Name="LightsToggle" Grid.Column="1" IsOn="False" OffContent="Выкл." OnContent="Вкл." />
+                </Grid>
+            </Border>
+
+            <StackPanel Spacing="8">
                 <Grid>
                     <Grid.ColumnDefinitions>
                         <ColumnDefinition Width="*" />

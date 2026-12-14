@@ -34,4 +34,11 @@
     <Copy SourceFiles="$(MSBuildThisFileDirectory)..\snow_overlay\target-gui\release\snow_overlay.exe"
           DestinationFiles="$(PublishDir)snow_overlay.exe" />
   </Target>
+
+  <Target Name="CopyCompiledXamlToPublishDirectory" AfterTargets="Publish">
+    <ItemGroup>
+      <CompiledXaml Include="$(OutDir)*.xbf" />
+    </ItemGroup>
+    <Copy SourceFiles="@(CompiledXaml)" DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+  </Target>
 </Project>

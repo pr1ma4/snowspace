@@ -35,6 +35,7 @@ public sealed partial class MainWindow : Window
         }
         AppWindow.Closing += AppWindow_Closing;
         SnowToggle.Toggled += SnowToggle_Toggled;
+        LightsToggle.Toggled += LightsToggle_Toggled;
         RateSlider.ValueChanged += RateSlider_ValueChanged;
         TractorButton.Click += TractorButton_Click;
         Closed += MainWindow_Closed;
@@ -46,6 +47,7 @@ public sealed partial class MainWindow : Window
         {
             StatusText.Text = "Не найден snow_overlay.exe. Пересобери проект через Cargo.";
             SnowToggle.IsEnabled = false;
+            LightsToggle.IsEnabled = false;
             RateSlider.IsEnabled = false;
             TractorButton.IsEnabled = false;
             return;
@@ -64,6 +66,7 @@ public sealed partial class MainWindow : Window
             _engine = Process.Start(start);
             if (_engine is null) throw new InvalidOperationException("The snow engine did not start.");
             Send("enabled 1");
+            Send("lights 0");
             SendRate();
             StatusText.Text = "Снег идёт поверх окон. Закрытие окна скрывает приложение в трей.";
         }
@@ -72,6 +75,7 @@ public sealed partial class MainWindow : Window
             StartupDiagnostics.Write($"Rust engine startup failed: {ex}");
             StatusText.Text = $"Не удалось запустить снег: {ex.Message}";
             SnowToggle.IsEnabled = false;
+            LightsToggle.IsEnabled = false;
             RateSlider.IsEnabled = false;
             TractorButton.IsEnabled = false;
         }
@@ -82,6 +86,12 @@ public sealed partial class MainWindow : Window
         Send($"enabled {(SnowToggle.IsOn ? 1 : 0)}");
         SnowStateText.Text = SnowToggle.IsOn ? "Идёт снег" : "Снегопад остановлен";
         UpdateTraySnowItem();
+    }
+
+    private void LightsToggle_Toggled(object sender, RoutedEventArgs e)
+    {
+        Send($"lights {(LightsToggle.IsOn ? 1 : 0)}");
+        LightsStateText.Text = LightsToggle.IsOn ? "Включена" : "Выключена";
     }
 
     private void RateSlider_ValueChanged(object sender, Microsoft.UI.Xaml.Controls.Primitives.RangeBaseValueChangedEventArgs e)

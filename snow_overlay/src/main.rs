@@ -27,8 +27,11 @@ const SM_XVIRTUALSCREEN: i32 = 76;
 const SM_YVIRTUALSCREEN: i32 = 77;
 const SM_CXVIRTUALSCREEN: i32 = 78;
 const SM_CYVIRTUALSCREEN: i32 = 79;
+const VK_LBUTTON: i32 = 0x01;
+const SNOW_SCOOP_BAND: i32 = 96;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Point { x: i32, y: i32 }
 #[repr(C)]
 struct Size { cx: i32, cy: i32 }
@@ -67,6 +70,8 @@ unsafe extern "system" {
     fn ShowWindow(hwnd: Hwnd, cmd: i32) -> i32;
     fn SetWindowPos(hwnd: Hwnd, after: Hwnd, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
     fn GetSystemMetrics(index: i32) -> i32;
+    fn GetAsyncKeyState(key: i32) -> i16;
+    fn GetCursorPos(point: *mut Point) -> i32;
     fn EnumWindows(callback: Option<unsafe extern "system" fn(Hwnd, Lparam) -> i32>, data: Lparam) -> i32;
     fn IsWindowVisible(hwnd: Hwnd) -> i32;
     fn IsIconic(hwnd: Hwnd) -> i32;
@@ -103,11 +108,14 @@ struct WindowCandidate { hwnd: Hwnd, rect: Rect }
 struct WindowSnow { hwnd: Hwnd, rect: Rect, snow_y: i32, snow_below: bool,
                     snowline: Vec<f32>, visible_ranges: Vec<(i32, i32)> }
 struct EnumContext { excluded_hwnd: Hwnd, excluded_pid: u32, view: Rect, windows: Vec<WindowCandidate> }
+struct Snowball { x: f32, y: f32, radius: f32, vy: f32, dragging: bool }
+struct SnowDrag { active: bool, carried: f32, last: Point, cursor: Point,
+                  held_ball: Option<usize>, grab_dx: f32, grab_dy: f32 }
 
 #[derive(Clone, Copy)]
 enum LandingTarget { Window { surface: usize, column: usize }, Floor { column: usize } }
 
-enum Control { Enabled(bool), Rate(f32), Tractor, Quit }
+enum Control { Enabled(bool), Rate(f32), Lights(bool), Tractor, Quit }
 
 fn random(seed: &mut u32) -> f32 {
     *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
@@ -150,6 +158,308 @@ fn draw_circle(buf: &mut [u32], w: usize, h: usize, cx: i32, cy: i32, r: i32, co
     for dy in -r..=r { for dx in -r..=r {
         if dx * dx + dy * dy <= r * r { put(buf, w, h, cx + dx, cy + dy, color); }
     }}
+}
+
+fn in_scoop_zone(point: Point, view: Rect) -> bool {
+    point.x >= view.left && point.x < view.right
+        && point.y >= view.bottom - SNOW_SCOOP_BAND && point.y < view.bottom
+}
+
+fn collect_snow_along_path(line: &mut [f32], view: Rect, from: Point, to: Point, drag: &mut SnowDrag) {
+    let dx = to.x - from.x;
+    let dy = to.y - from.y;
+    let steps = dx.abs().max(dy.abs());
+    if steps == 0 { return; }
+    for step in 1..=steps {
+        let point = Point {
+            x: from.x + dx * step / steps,
+            y: from.y + dy * step / steps,
+        };
+        if !in_scoop_zone(point, view) { continue; }
+        let center = point.x - view.left;
+        for offset in -8..=8 {
+            let column = center + offset;
+            if column < 0 || column >= line.len() as i32 { continue; }
+            let weight = 1.0 - (offset.abs() as f32 / 9.0);
+            let amount = line[column as usize].min(0.18 * weight);
+            line[column as usize] -= amount;
+            drag.carried += amount;
+        }
+    }
+}
+
+fn update_snow_drag(line: &mut [f32], view: Rect, balls: &mut Vec<Snowball>, drag: &mut SnowDrag,
+                    previous_left_down: &mut bool) {
+    let left_down = unsafe { GetAsyncKeyState(VK_LBUTTON) < 0 };
+    let mut cursor = Point { x: 0, y: 0 };
+    if unsafe { GetCursorPos(&mut cursor) } == 0 {
+        *previous_left_down = left_down;
+        return;
+    }
+
+    // Click a placed snowball to move it; otherwise a held drag into the bottom
+    // strip gathers snow. The overlay is click-through, so use global input.
+    if left_down && !*previous_left_down && !drag.active && drag.held_ball.is_none() {
+        let hit = balls.iter().enumerate().rev().find_map(|(i, ball)| {
+            let dx = cursor.x as f32 - view.left as f32 - ball.x;
+            let dy = cursor.y as f32 - view.top as f32 - ball.y;
+            (dx * dx + dy * dy <= ball.radius * ball.radius).then_some(i)
+        });
+        if let Some(index) = hit {
+            let ball = &mut balls[index];
+            ball.dragging = true;
+            drag.held_ball = Some(index);
+            drag.grab_dx = ball.x - (cursor.x - view.left) as f32;
+            drag.grab_dy = ball.y - (cursor.y - view.top) as f32;
+        }
+    }
+
+    if left_down && drag.held_ball.is_some() {
+        let index = drag.held_ball.unwrap();
+        if let Some(ball) = balls.get_mut(index) {
+            ball.x = ((cursor.x - view.left) as f32 + drag.grab_dx).clamp(ball.radius, line.len() as f32 - ball.radius);
+            ball.y = ((cursor.y - view.top) as f32 + drag.grab_dy).clamp(ball.radius, view.bottom as f32 - view.top as f32 - ball.radius);
+        }
+    } else if left_down && !drag.active && in_scoop_zone(cursor, view) {
+        drag.active = true;
+        drag.carried = 0.0;
+        drag.last = cursor;
+        drag.cursor = cursor;
+    } else if left_down && drag.active {
+        collect_snow_along_path(line, view, drag.last, cursor, drag);
+        drag.cursor = cursor;
+        if in_scoop_zone(cursor, view) { drag.last = cursor; }
+    } else if !left_down {
+        if let Some(index) = drag.held_ball.take() {
+            if let Some(ball) = balls.get_mut(index) { ball.dragging = false; }
+        }
+        if drag.active {
+            if drag.carried >= 0.5 {
+                let radius = ((drag.carried * 2.0 / std::f32::consts::PI).sqrt()).clamp(7.0, 80.0);
+                balls.push(Snowball {
+                    x: (cursor.x - view.left) as f32,
+                    y: (cursor.y - view.top) as f32,
+                    radius, vy: 0.0, dragging: false,
+                });
+            }
+            drag.active = false;
+            drag.carried = 0.0;
+        }
+    }
+    *previous_left_down = left_down;
+}
+
+fn update_snowballs(balls: &mut [Snowball], snowline: &[f32], h: usize, dt: f32) {
+    for ball in balls.iter_mut().filter(|ball| !ball.dragging) {
+        ball.vy = (ball.vy + 900.0 * dt).min(700.0);
+        ball.y += ball.vy * dt;
+    }
+    // A few solver passes let stacked circles settle. A small ball that reaches
+    // the top footprint of a larger ball is pulled to its center and held there.
+    for _ in 0..4 {
+        for i in 0..balls.len() {
+            if balls[i].dragging { continue; }
+            let floor_x = balls[i].x.round().clamp(0.0, snowline.len().saturating_sub(1) as f32) as usize;
+            let floor_y = h as f32 - snowline[floor_x];
+            if balls[i].y + balls[i].radius > floor_y {
+                balls[i].y = floor_y - balls[i].radius;
+                balls[i].vy = 0.0;
+            }
+            for j in (i + 1)..balls.len() {
+                let upper = if balls[i].y <= balls[j].y { i } else { j };
+                let lower = if upper == i { j } else { i };
+                if balls[upper].dragging { continue; }
+                let dx = balls[upper].x - balls[lower].x;
+                let dy = balls[lower].y - balls[upper].y;
+                let min_distance = balls[upper].radius + balls[lower].radius;
+
+                // Magnetic snap: when the upper ball enters the lower ball's
+                // footprint near its top, center it and cancel the slide.
+                let snap_distance = (balls[upper].radius * 1.5).clamp(12.0, 30.0);
+                if !balls[lower].dragging
+                    && dx.abs() <= balls[lower].radius * 0.95
+                    && dy > 0.0 && dy <= min_distance + snap_distance
+                {
+                    balls[upper].x = balls[lower].x;
+                    balls[upper].y = balls[lower].y - min_distance;
+                    balls[upper].vy = 0.0;
+                    continue;
+                }
+
+                let dx = balls[i].x - balls[j].x;
+                let dy = balls[i].y - balls[j].y;
+                let distance = (dx * dx + dy * dy).sqrt().max(0.001);
+                if distance < min_distance {
+                    let overlap = min_distance - distance;
+                    if balls[j].dragging {
+                        balls[i].x += dx / distance * overlap;
+                        balls[i].y += dy / distance * overlap;
+                    } else {
+                        balls[i].x += dx / distance * overlap * 0.5;
+                        balls[i].y += dy / distance * overlap * 0.5;
+                    }
+                    if balls[i].y < balls[j].y && balls[i].vy > 0.0 { balls[i].vy = 0.0; }
+                    if balls[j].y < balls[i].y && balls[j].vy > 0.0 { balls[j].vy = 0.0; }
+                }
+            }
+        }
+    }
+}
+
+fn draw_snow_drag(buf: &mut [u32], w: usize, h: usize, view_x: i32, view_y: i32, drag: &SnowDrag) {
+    if !drag.active { return; }
+    let radius = ((drag.carried * 2.0 / std::f32::consts::PI).sqrt()).clamp(3.0, 34.0) as i32;
+    let x = drag.cursor.x - view_x;
+    let y = drag.cursor.y - view_y;
+    draw_circle(buf, w, h, x, y, radius, 0xFFE8_F4_FF);
+    draw_circle(buf, w, h, x - radius / 3, y - radius / 3, (radius / 4).max(1), 0xFFFFFFFF);
+}
+
+fn draw_snowballs(buf: &mut [u32], w: usize, h: usize, balls: &[Snowball]) {
+    for ball in balls {
+        let cx = ball.x.round() as i32;
+        let cy = ball.y.round() as i32;
+        let r = ball.radius.round() as i32;
+        draw_circle(buf, w, h, cx, cy, r, 0xFFE8_F4_FF);
+        draw_circle(buf, w, h, cx - r / 3, cy - r / 3, (r / 4).max(1), 0xFFFFFFFF);
+    }
+}
+
+fn is_snowball_stack(upper: &Snowball, lower: &Snowball) -> bool {
+    let vertical_gap = lower.y - upper.y;
+    let expected_gap = upper.radius + lower.radius;
+    !upper.dragging && !lower.dragging
+        && lower.radius >= upper.radius * 1.12
+        && (upper.x - lower.x).abs() <= lower.radius * 0.22
+        && (vertical_gap - expected_gap).abs() <= 9.0
+}
+
+fn snowman_heads(balls: &[Snowball]) -> Vec<usize> {
+    let mut heads = Vec::new();
+    for head in 0..balls.len() {
+        for middle in 0..balls.len() {
+            if middle == head || !is_snowball_stack(&balls[head], &balls[middle]) { continue; }
+            if (0..balls.len()).any(|base| {
+                base != head && base != middle
+                    && is_snowball_stack(&balls[middle], &balls[base])
+            }) {
+                heads.push(head);
+                break;
+            }
+        }
+    }
+    heads
+}
+
+fn draw_triangle(buf: &mut [u32], w: usize, h: usize,
+                 a: (i32, i32), b: (i32, i32), c: (i32, i32), color: u32) {
+    let min_x = a.0.min(b.0).min(c.0);
+    let max_x = a.0.max(b.0).max(c.0);
+    let min_y = a.1.min(b.1).min(c.1);
+    let max_y = a.1.max(b.1).max(c.1);
+    let edge = |p: (i32, i32), q: (i32, i32), x: i32, y: i32| {
+        (x - p.0) * (q.1 - p.1) - (y - p.1) * (q.0 - p.0)
+    };
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let e1 = edge(a, b, x, y);
+            let e2 = edge(b, c, x, y);
+            let e3 = edge(c, a, x, y);
+            if (e1 >= 0 && e2 >= 0 && e3 >= 0) || (e1 <= 0 && e2 <= 0 && e3 <= 0) {
+                put(buf, w, h, x, y, color);
+            }
+        }
+    }
+}
+
+fn draw_snowman_accessories(buf: &mut [u32], w: usize, h: usize, balls: &[Snowball]) {
+    for head_index in snowman_heads(balls) {
+        let head = &balls[head_index];
+        let cx = head.x.round() as i32;
+        let cy = head.y.round() as i32;
+        let r = head.radius.round().max(7.0) as i32;
+
+        // A small black top hat sits just over the head.
+        let brim_y = cy - r + 1;
+        let brim_w = (r * 3 / 2).max(10);
+        draw_rect(buf, w, h, cx - brim_w / 2, brim_y - 2, brim_w, 3, 0xFF20252B);
+        let crown_w = (r * 3 / 4).max(7);
+        let crown_h = (r * 3 / 5).max(6);
+        draw_rect(buf, w, h, cx - crown_w / 2, brim_y - crown_h, crown_w, crown_h, 0xFF20252B);
+        draw_rect(buf, w, h, cx - crown_w / 2, brim_y - 4, crown_w, 2, 0xFFB34343);
+
+        // Face points to the right: two dark eyes and a carrot nose.
+        let eye_r = (r / 9).max(1);
+        let eye_y = cy - r / 5;
+        draw_circle(buf, w, h, cx + r / 8, eye_y, eye_r, 0xFF25282B);
+        draw_circle(buf, w, h, cx + r * 2 / 5, eye_y, eye_r, 0xFF25282B);
+        let root_x = cx + r / 2;
+        let nose_y = cy + r / 12;
+        draw_triangle(buf, w, h,
+            (root_x, nose_y - (r / 10).max(1)),
+            (cx + r, nose_y),
+            (root_x, nose_y + (r / 10).max(1)),
+            0xFFFF8A24);
+    }
+}
+
+fn draw_line(buf: &mut [u32], w: usize, h: usize, from: (i32, i32), to: (i32, i32), color: u32) {
+    let dx = to.0 - from.0;
+    let dy = to.1 - from.1;
+    let steps = dx.abs().max(dy.abs()).max(1);
+    for step in 0..=steps {
+        let x = from.0 + dx * step / steps;
+        let y = from.1 + dy * step / steps;
+        put(buf, w, h, x, y, color);
+    }
+}
+
+fn garland_point(theta: f32, width: f32, height: f32, screen_width: f32, right: bool) -> (i32, i32) {
+    let x = width * theta.sin();
+    let y = height * theta.cos();
+    let x = if right { screen_width - 1.0 - x } else { x };
+    (x.round() as i32, y.round() as i32)
+}
+
+fn draw_garland_side(buf: &mut [u32], w: usize, h: usize, right: bool) {
+    let width = (w as f32 * 0.055).clamp(72.0, 112.0);
+    let height = 72.0f32;
+    let steps = 144;
+    let mut previous = garland_point(0.0, width, height, w as f32, right);
+    for step in 1..=steps {
+        let theta = std::f32::consts::FRAC_PI_2 * step as f32 / steps as f32;
+        let point = garland_point(theta, width, height, w as f32, right);
+        // A dark green cord with a subtle lighter edge stays crisp over both
+        // bright and dark windows.
+        draw_line(buf, w, h, previous, point, 0xFF25352D);
+        draw_line(buf, w, h, (previous.0, previous.1 + 1), (point.0, point.1 + 1), 0xFF52634F);
+        previous = point;
+    }
+
+    let bulbs = [
+        (0xFFFF4657, 0x3030_0609),
+        (0xFF35D981, 0x3006_3018),
+        (0xFF4A9DFF, 0x3008_1830),
+        (0xFFFFC84A, 0x3028_1C05),
+        (0xFFC879FF, 0x301C_0830),
+    ];
+    for index in 0..8 {
+        let theta = 0.10 + index as f32 * 0.195;
+        let (x, y) = garland_point(theta, width, height, w as f32, right);
+        let bulb_y = y + 5;
+        let (color, glow) = bulbs[index % bulbs.len()];
+        draw_line(buf, w, h, (x, y), (x, bulb_y - 3), 0xFF26352E);
+        draw_circle(buf, w, h, x, bulb_y, 8, glow);
+        draw_circle(buf, w, h, x, bulb_y, 5, 0xFF26352E);
+        draw_circle(buf, w, h, x, bulb_y, 4, color);
+        draw_circle(buf, w, h, x - 1, bulb_y - 2, 1, 0xFFFFFFFF);
+    }
+}
+
+fn draw_garland(buf: &mut [u32], w: usize, h: usize) {
+    if w == 0 { return; }
+    draw_garland_side(buf, w, h, false);
+    draw_garland_side(buf, w, h, true);
 }
 
 fn draw_tractor(buf: &mut [u32], w: usize, h: usize, center_x: f32) {
@@ -368,11 +678,16 @@ fn draw_window_snow(buf: &mut [u32], w: usize, h: usize, view_x: i32, view_y: i3
 }
 
 fn render(buf: &mut [u32], w: usize, h: usize, view_x: i32, view_y: i32,
-          flakes: &mut Vec<Flake>, snowline: &mut [f32], surfaces: &mut [WindowSnow],
-          elapsed: f32, enabled: bool, rate: f32, spawn_credit: &mut f32,
-          tractor: &mut Tractor, seed: &mut u32) {
+          flakes: &mut Vec<Flake>, snowline: &mut [f32], balls: &mut Vec<Snowball>, surfaces: &mut [WindowSnow],
+          elapsed: f32, enabled: bool, lights: bool, rate: f32, spawn_credit: &mut f32,
+          tractor: &mut Tractor, seed: &mut u32, snow_drag: &SnowDrag) {
     buf.fill(0);
-    let average_snow = snowline.iter().sum::<f32>() / w.max(1) as f32;
+    // Count placed balls by their visible snow area. Adding one part to a
+    // snowman must not look like a sudden screen-wide snow-depth increase.
+    let ball_load = balls.iter()
+        .map(|ball| std::f32::consts::PI * ball.radius * ball.radius)
+        .sum::<f32>() / w.max(1) as f32;
+    let average_snow = snowline.iter().sum::<f32>() / w.max(1) as f32 + ball_load;
     if average_snow < 14.0 { tractor.auto_armed = true; }
     if average_snow >= 28.0 && tractor.auto_armed && !tractor.active {
         start_tractor(tractor, w);
@@ -386,6 +701,14 @@ fn render(buf: &mut [u32], w: usize, h: usize, view_x: i32, view_y: i32,
         for x in clear_start.max(0)..clear_end.min(w as i32) {
             snowline[x as usize] = 0.0;
         }
+        // The blade clears balls that sit on the ground. Balls stacked above
+        // them are left in place so they can fall after their support is gone.
+        let plow_left = clear_start as f32;
+        let plow_right = clear_end as f32;
+        balls.retain(|ball| {
+            ball.dragging || ball.y + ball.radius < h as f32 - 34.0
+                || ball.x + ball.radius < plow_left || ball.x - ball.radius > plow_right
+        });
         if tractor.x < -100.0 { tractor.active = false; }
     }
     // A small, gently uneven ridge makes the accumulated snow read as a soft bank.
@@ -401,6 +724,8 @@ fn render(buf: &mut [u32], w: usize, h: usize, view_x: i32, view_y: i32,
             put(buf, w, h, x as i32, y, 0xFFE8_F4_FF);
         }
     }
+    draw_snowballs(buf, w, h, balls);
+    draw_snowman_accessories(buf, w, h, balls);
     draw_window_snow(buf, w, h, view_x, view_y, surfaces);
 
     // Rate is configured in flakes/second for a 1550 px wide screen.
@@ -442,6 +767,8 @@ fn render(buf: &mut [u32], w: usize, h: usize, view_x: i32, view_y: i32,
     }
     flakes.retain(|f| f.y < h as f32 + 5.0);
     if tractor.x > -100.0 && tractor.active { draw_tractor(buf, w, h, tractor.x); }
+    draw_snow_drag(buf, w, h, view_x, view_y, snow_drag);
+    if lights { draw_garland(buf, w, h); }
 }
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
@@ -473,6 +800,7 @@ fn read_controls() -> Receiver<Control> {
                 Some("rate") => if let Some(value) = parts.next().and_then(|s| s.parse::<f32>().ok()) {
                     if value.is_finite() { let _ = sender.send(Control::Rate(value.clamp(1.0, 60.0))); }
                 },
+                Some("lights") => { let _ = sender.send(Control::Lights(parts.next() == Some("1"))); }
                 Some("tractor") => { let _ = sender.send(Control::Tractor); }
                 Some("quit") => { let _ = sender.send(Control::Quit); break; }
                 _ => {}
@@ -527,8 +855,16 @@ fn main() {
         let mut next_window_scan = Instant::now();
         let mut spawn_credit = 0.0f32;
         let mut enabled = true;
+        let mut lights = false;
         let mut rate = snow_rate;
         let mut tractor = Tractor { x: -200.0, active: false, auto_armed: true };
+        let mut snow_drag = SnowDrag {
+            active: false, carried: 0.0,
+            last: Point { x: 0, y: 0 }, cursor: Point { x: 0, y: 0 },
+            held_ball: None, grab_dx: 0.0, grab_dy: 0.0,
+        };
+        let mut snowballs: Vec<Snowball> = Vec::new();
+        let mut previous_left_down = false;
         let mut seed = Instant::now().elapsed().as_nanos() as u32 ^ (w as u32).wrapping_mul(h as u32);
         let mut last = Instant::now();
         let mut msg: Msg = mem::zeroed();
@@ -539,6 +875,7 @@ fn main() {
                     match command {
                         Control::Enabled(value) => enabled = value,
                         Control::Rate(value) => rate = value,
+                        Control::Lights(value) => lights = value,
                         Control::Tractor => start_tractor(&mut tractor, w),
                         Control::Quit => running = false,
                     }
@@ -549,6 +886,7 @@ fn main() {
                 TranslateMessage(&msg); DispatchMessageW(&msg);
             }
             if !running { break; }
+            update_snow_drag(&mut snowline, view, &mut snowballs, &mut snow_drag, &mut previous_left_down);
             let now = Instant::now();
             if now >= next_window_scan {
                 let windows = enumerate_windows(hwnd, excluded_pid, view);
@@ -557,8 +895,9 @@ fn main() {
             }
             let dt = (now - last).as_secs_f32().min(0.05);
             last = now;
-            render(buffer, w, h, x, y, &mut flakes, &mut snowline, &mut window_snow,
-                dt, enabled, rate, &mut spawn_credit, &mut tractor, &mut seed);
+            update_snowballs(&mut snowballs, &snowline, h, dt);
+            render(buffer, w, h, x, y, &mut flakes, &mut snowline, &mut snowballs, &mut window_snow,
+                dt, enabled, lights, rate, &mut spawn_credit, &mut tractor, &mut seed, &snow_drag);
             let dest = Point { x, y };
             let size = Size { cx: w as i32, cy: h as i32 };
             let src = Point { x: 0, y: 0 };
